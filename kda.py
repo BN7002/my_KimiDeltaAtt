@@ -56,8 +56,8 @@ class KDA(nn.Module):
         self.alpha_rank = alpha_rank
         self.W_alpha_down = nn.Parameter(torch.randn(alpha_rank, d_x))
         self.W_alpha_up = nn.Parameter(torch.randn(d_k, alpha_rank))
-        self.beta_alfa = nn.Parameter(torch.randn(d_k))
-        self.A_h = nn.Parameter(torch.randn(1, 1))
+        self.b_alpha = nn.Parameter(torch.randn(d_k))
+        self.A_h_log = nn.Parameter(torch.zeros(1, 1))
         # self.UT_transform = UT_transform() # jeszcze nie zrobione
 
 
@@ -76,11 +76,13 @@ class KDA(nn.Module):
         z_t = torch.matmul(self.W_alpha_down, x.transpose(-2, -1))
         # print(f"{z_t.shape}")
         z_t = torch.matmul(self.W_alpha_up, z_t).transpose(-2, -1)
-        z_t = z_t + self.beta_alfa
+        z_t = z_t + self.b_alpha
         # (4)
         
         # (5)
-        g_t = self.g_min*F.sigmoid( torch.exp(torch.mul(torch.exp(self.A_h), z_t)))
+        g_t = self.g_min * torch.sigmoid(torch.exp(self.A_h) * z_t)
+
+        #self.g_min*F.sigmoid( torch.exp(torch.mul(torch.exp(self.A_h), z_t)))
         alfa_t = torch.exp(g_t)
         # print(f"alfa_t", alfa_t.shape)
         # print(f"z_t", z_t.shape)
@@ -94,7 +96,7 @@ class KDA(nn.Module):
         S_t = (torch.eye(self.d_k) - torch.mul(Beta_t.unsqueeze(-1), kkT)) @ S_decay + torch.mul(Beta_t.unsqueeze(-1), torch.einsum("bie,biv->biev", k_t, v_t))
         
 
-        print(torch.any(torch.isfinite(S_t)))
+        # print(torch.any(torch.isfinite(S_t)))
         # print(f"{S_t.shape}, q_t: {q_t.shape}")
         o_t_tilde = torch.einsum("bldv,bld->blv", S_t, q_t)
         return o_t_tilde, S_t
