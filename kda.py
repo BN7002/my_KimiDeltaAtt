@@ -14,7 +14,7 @@ class ShortConv(nn.Module):
             in_channels=d_model,
             out_channels=d_model,
             kernel_size=self.kernel_size,
-            groups=d_model//4,
+            groups=d_model,
             bias=False,
             padding=kernel_size-1
         )
@@ -31,14 +31,14 @@ class ShortConv(nn.Module):
 
 class UT_transform(nn.Module):
     def __init__(self, ):
-        super(self).__init__()
+        super().__init__()
 
     def forward(self, x):
         pass
 class KDA(nn.Module):
     def __init__(self, d_k, d_x, d_v, alpha_rank, kernel_size, channel_size):
         super().__init__()
-        self.g_min = torch.tensor([-5.0])
+        self.register_buffer("g_min", torch.tensor([-5.0]))
         self.kernel_size = kernel_size
         self.channel_size = channel_size
         self.chunk_size = 4
@@ -46,17 +46,20 @@ class KDA(nn.Module):
         self.d_x = d_x
         self.d_v = d_v
         # self.d_bottleneck = d_bn
+
+        in_scale = d_x ** 0.5
+        alpha_scale = alpha_rank ** 0.5
         self.sh_conv_query = ShortConv(d_k, kernel_size=self.kernel_size)
         self.sh_conv_key = ShortConv(d_k, kernel_size=self.kernel_size)
-        self.sh_conv_value = ShortConv(d_k, kernel_size=self.kernel_size)
-        self.W_query = nn.Parameter(torch.randn(d_k, d_x)) 
-        self.W_key = nn.Parameter(torch.randn(d_k, d_x))
-        self.W_value = nn.Parameter(torch.randn(d_k, d_x))
-        self.W_beta = nn.Parameter(torch.randn(1, d_x))
+        self.sh_conv_value = ShortConv(d_v, kernel_size=self.kernel_size)
+        self.W_query = nn.Parameter(torch.randn(d_k, d_x) / in_scale)
+        self.W_key = nn.Parameter(torch.randn(d_k, d_x) / in_scale)
+        self.W_value = nn.Parameter(torch.randn(d_v, d_x) / in_scale)
+        self.W_beta = nn.Parameter(torch.randn(1, d_x) / in_scale)
         self.alpha_rank = alpha_rank
-        self.W_alpha_down = nn.Parameter(torch.randn(alpha_rank, d_x))
-        self.W_alpha_up = nn.Parameter(torch.randn(d_k, alpha_rank))
-        self.b_alpha = nn.Parameter(torch.randn(d_k))
+        self.W_alpha_down = nn.Parameter(torch.randn(alpha_rank, d_x) / in_scale)
+        self.W_alpha_up = nn.Parameter(torch.randn(d_k, alpha_rank) / alpha_scale)
+        self.b_alpha = nn.Parameter(torch.zeros(d_k))
         self.A_h_log = nn.Parameter(torch.zeros(1, 1))
         # self.UT_transform = UT_transform() # jeszcze nie zrobione
 
@@ -80,7 +83,7 @@ class KDA(nn.Module):
         # (4)
         
         # (5)
-        g_t = self.g_min * torch.sigmoid(torch.exp(self.A_h) * z_t)
+        g_t = self.g_min * torch.sigmoid(torch.exp(self.A_h_log) * z_t)
 
         #self.g_min*F.sigmoid( torch.exp(torch.mul(torch.exp(self.A_h), z_t)))
         alfa_t = torch.exp(g_t)
@@ -89,27 +92,23 @@ class KDA(nn.Module):
         return q_t, k_t, v_t, Beta_t, alfa_t
 
     def S_update(self, x, S_in):
-        q_t, k_t, v_t, Beta_t, alfa_t = self.make_activations(x)
-        S_decay = alfa_t.unsqueeze(-1) * S_in
-        
-        kkT = torch.einsum("bld, ble-> blde", k_t, k_t)
-        S_t = (torch.eye(self.d_k) - torch.mul(Beta_t.unsqueeze(-1), kkT)) @ S_decay + torch.mul(Beta_t.unsqueeze(-1), torch.einsum("bie,biv->biev", k_t, v_t))
-        
-
-        # print(torch.any(torch.isfinite(S_t)))
-        # print(f"{S_t.shape}, q_t: {q_t.shape}")
-        o_t_tilde = torch.einsum("bldv,bld->blv", S_t, q_t)
-        return o_t_tilde, S_t
+        return self.forward(x, S_in)
 
     def forward(self, x, S_in=None):
+        B, L, _ = x.shape
+        q, k, v, beta, alpha = self.make_activations(x)
 
-        
-        q_t, k_t, v_t, Beta_t, alfa_t = self.make_activations(x)
-        # print(f"q_t: {q_t.shape}")
-        # print(f"k_t: {k_t.shape}")
-        # print(f"v_t: {v_t.shape}")
-        # print(f"Beta_t: {Beta_t.shape}")
-        # print(f"alfa_t: {alfa_t.shape}")
+        outs = []
+        S = x.new_zeros(B, self.d_k, self.d_v) if S_in is None else S_in
+        for t in range(L):
+            S = alpha[:, t].unsqueeze(-1) * S
+            k_t, v_t, q_t, b_t = k[:, t], v[:, t], q[:, t], beta[:, t]
+            v_pred = torch.einsum("bdv,bd->bv", S, k_t)
+            delta = b_t * (v_t - v_pred)
+            S = S + torch.einsum("bd,bv->bdv", k_t, delta)
+            outs.append(torch.einsum("bdv,bd->bv", S, q_t))
+
+        return torch.stack(outs, dim=1), S
 
 
 def stats(name, x):
@@ -139,9 +138,10 @@ D_V = 128
 alpha_rank = 64
 kda = KDA(d_k=D_K, d_x=D_X, d_v=D_V,alpha_rank=alpha_rank, kernel_size=4, channel_size=4)
 
-x = torch.randn(1, 1, D_X)
+x = torch.randn(2, 16, D_X)
 
-y, s_t = kda.S_update(x, torch.zeros((D_K, D_K)))
-print(y, s_t)
+y, s_t = kda(x)
+stats("y", y)
+stats("s_t", s_t)
 # print(y.shape)
 
